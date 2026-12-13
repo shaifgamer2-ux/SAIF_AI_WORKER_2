@@ -1,0 +1,69 @@
+name: SAIF AI Drive Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_name:
+        description: 'File ka naam (Test ke liye)'
+        required: false
+        default: 'saif_ai_test.txt'
+
+jobs:
+  upload-to-drive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Requests
+        run: pip install requests
+
+      - name: Upload File to Google Drive
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          FILE_NAME: ${{ github.event.inputs.file_name || 'saif_ai_test.txt' }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, requests
+
+          # 1. Refresh Token se naya Access Token lo
+          token_res = requests.post("https://oauth2.googleapis.com/token", data={
+              "client_id": os.environ["GDRIVE_CLIENT_ID"],
+              "client_secret": os.environ["GDRIVE_CLIENT_SECRET"],
+              "refresh_token": os.environ["GDRIVE_REFRESH_TOKEN"],
+              "grant_type": "refresh_token"
+          })
+          token_res.raise_for_status()
+          access_token = token_res.json()["access_token"]
+
+          # 2. Test file banao
+          file_name = os.environ["FILE_NAME"]
+          with open(file_name, "w") as f:
+              f.write("SAIF AI GitHub Worker se Google Drive upload 100% successful!")
+
+          # 3. Google Drive Folder mein upload karo
+          metadata = {
+              "name": file_name,
+              "parents": [os.environ["GDRIVE_FOLDER_ID"]]
+          }
+          files = {
+              "data": ("metadata", json.dumps(metadata), "application/json; charset=UTF-8"),
+              "file": open(file_name, "rb")
+          }
+          upload_res = requests.post(
+              "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+              headers={"Authorization": f"Bearer {access_token}"},
+              files=files
+          )
+          upload_res.raise_for_status()
+          print("SUCCESS! File ID:", upload_res.json().get("id"))
+          EOF
+          
