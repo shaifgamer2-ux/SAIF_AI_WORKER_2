@@ -34,36 +34,36 @@ jobs:
           python3 - << 'EOF'
           import os, json, requests
 
-          # 1. Refresh Token se naya Access Token lo
           token_res = requests.post("https://oauth2.googleapis.com/token", data={
-              "client_id": os.environ["GDRIVE_CLIENT_ID"],
-              "client_secret": os.environ["GDRIVE_CLIENT_SECRET"],
-              "refresh_token": os.environ["GDRIVE_REFRESH_TOKEN"],
+              "client_id": os.environ["GDRIVE_CLIENT_ID"].strip(),
+              "client_secret": os.environ["GDRIVE_CLIENT_SECRET"].strip(),
+              "refresh_token": os.environ["GDRIVE_REFRESH_TOKEN"].strip(),
               "grant_type": "refresh_token"
           })
-          token_res.raise_for_status()
+          if not token_res.ok:
+              print("TOKEN ERROR:", token_res.text)
+              token_res.raise_for_status()
           access_token = token_res.json()["access_token"]
 
-          # 2. Test file banao
           file_name = os.environ["FILE_NAME"]
           with open(file_name, "w") as f:
               f.write("SAIF AI GitHub Worker se Google Drive upload 100% successful!")
 
-          # 3. Google Drive Folder mein upload karo
           metadata = {
               "name": file_name,
-              "parents": [os.environ["GDRIVE_FOLDER_ID"]]
+              "parents": [os.environ["GDRIVE_FOLDER_ID"].strip()]
           }
           files = {
               "data": ("metadata", json.dumps(metadata), "application/json; charset=UTF-8"),
               "file": open(file_name, "rb")
           }
           upload_res = requests.post(
-              "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+              "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
               headers={"Authorization": f"Bearer {access_token}"},
               files=files
           )
-          upload_res.raise_for_status()
+          if not upload_res.ok:
+              print("UPLOAD ERROR:", upload_res.text)
+              upload_res.raise_for_status()
           print("SUCCESS! File ID:", upload_res.json().get("id"))
           EOF
-          
