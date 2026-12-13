@@ -1,0 +1,233 @@
+name: SAIF AI Main Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      user_id:
+        description: 'User ID'
+        required: true
+        default: 'test_user'
+      job_id:
+        description: 'Job ID'
+        required: true
+        default: 'job_001'
+      task_type:
+        description: 'apk | video | test'
+        required: true
+        default: 'test'
+      source_url:
+        description: 'Source ZIP/File URL'
+        required: false
+        default: ''
+      output_name:
+        description: 'Output filename'
+        required: false
+        default: 'saif_ai_output.txt'
+      lane:
+        description: 'Worker lane (1 to 15)'
+        required: false
+        default: '1'
+
+concurrency:
+  group: worker-lane-${{ github.event.inputs.lane || '1' }}
+  cancel-in-progress: false
+
+jobs:
+  process-task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Java 17 for APK
+        if: ${{ github.event.inputs.task_type == 'apk' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Python Requests
+        run: pip install requests
+
+      - name: Execute Task and Upload Privately
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          USER_ID: ${{ github.event.inputs.user_id }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          TASK_TYPE: ${{ github.event.inputs.task_type }}
+          SOURCE_URL: ${{ github.event.inputs.source_url }}
+          OUTPUT_NAME: ${{ github.event.inputs.output_name }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, time, zipfile, subprocess, glob, requests
+
+          db_url = os.environ["FIREBASE_DB_URL"].strip().rstrip("/")
+          db_secret = os.environ["FIREBASE_DB_SECRET"].strip()
+          user_id = os.environ["USER_ID"].strip()
+          job_id = os.environ["JOB_ID"].strip()
+          task_type = os.environ["TASK_TYPE"].strip()
+          source_url = os.environ["SOURCE_URL"].strip()
+          output_name = os.environ["OUTPUT_NAME"].strip()
+
+          MAX_BYTES = 200 * 1024 * 1024  # 200 MB limit
+
+          def fb_patch(path, payload):
+              requests.patch(f"{db_url}/{path}.json?auth={db_secret}", json=payload, timeout=15)
+
+          def fb_delete(path):
+              requests.delete(f"{db_url}/{path}.json?auth={db_secret}", timeout=15)
+
+          def get_gdrive_token():
+              res = requests.post("https://oauth2.googleapis.com/token", data={
+                  "client_id": os.environ["GDRIVE_CLIENT_ID"].strip(),
+                  "client_secret": os.environ["GDRIVE_CLIENT_SECRET"].strip(),
+                  "refresh_token": os.environ["GDRIVE_REFRESH_TOKEN"].strip(),
+                  "grant_type": "refresh_token"
+              }, timeout=20)
+              res.raise_for_status()
+              return res.json()["access_token"]
+
+          def download_source(url, dest):
+              with requests.get(url, stream=True, timeout=60) as r:
+                  r.raise_for_status()
+                  total = 0
+                  with open(dest, "wb") as f:
+                      for chunk in r.iter_content(chunk_size=1024 * 1024):
+                          if chunk:
+                              total += len(chunk)
+                              if total > MAX_BYTES:
+                                  raise ValueError("Input file 200 MB limit se badi hai.")
+                              f.write(chunk)
+
+          try:
+              fb_patch(f"jobs/{user_id}/{job_id}", {
+                  "status": "processing",
+                  "task_type": task_type,
+                  "started_at": int(time.time())
+              })
+
+              os.makedirs("work", exist_ok=True)
+              final_file = ""
+
+              if task_type == "test":
+                  final_file = f"work/{output_name or 'saif_ai_worker_test.txt'}"
+                  with open(final_file, "w") as f:
+                      f.write(f"SAIF AI Main Worker Test OK for job {job_id}")
+
+              elif task_type == "apk":
+                  if not source_url:
+                      raise ValueError("APK source_url missing hai.")
+                  zip_path = "work/source.zip"
+                  download_source(source_url, zip_path)
+                  with zipfile.ZipFile(zip_path, "r") as zf:
+                      zf.extractall("work/project")
+                  gradlew_list = glob.glob("work/project/**/gradlew", recursive=True)
+                  if not gradlew_list:
+                      raise ValueError("Project mein gradlew nahi mila.")
+                  proj_dir = os.path.dirname(gradlew_list[0])
+                  subprocess.run(["chmod", "+x", "gradlew"], cwd=proj_dir, check=True)
+                  subprocess.run(["./gradlew", "assembleDebug", "--no-daemon"], cwd=proj_dir, check=True)
+                  apks = glob.glob(f"{proj_dir}/**/outputs/apk/**/*.apk", recursive=True)
+                  if not apks:
+                      raise ValueError("APK compile hua par output file nahi mili.")
+                  final_file = apks[0]
+                  if not output_name.endswith(".apk"):
+                      output_name = f"saif_ai_{job_id}.apk"
+
+              elif task_type == "video":
+                  if not source_url:
+                      raise ValueError("Video source_url missing hai.")
+                  in_file = "work/input_media"
+                  download_source(source_url, in_file)
+                  probe = subprocess.check_output([
+                      "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                      "-of", "default=noprint_wrappers=1:nokey=1", in_file
+                  ]).decode().strip()
+                  duration = float(probe or 0)
+                  if duration > 240:
+                      raise ValueError("Video 4 minute se bada hai. Phone par render hoga.")
+                  if not output_name.endswith(".mp4"):
+                      output_name = f"saif_ai_{job_id}.mp4"
+                  final_file = f"work/{output_name}"
+                  subprocess.run([
+                      "ffmpeg", "-y", "-i", in_file,
+                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                      "-c:a", "aac", "-b:a", "128k", final_file
+                  ], check=True)
+
+              else:
+                  raise ValueError(f"Unknown task_type: {task_type}")
+
+              if os.path.getsize(final_file) > MAX_BYTES:
+                  raise ValueError("Output file 200 MB limit se badi ho gayi.")
+
+              access_token = get_gdrive_token()
+              headers = {"Authorization": f"Bearer {access_token}"}
+              metadata = {
+                  "name": output_name,
+                  "parents": [os.environ["GDRIVE_FOLDER_ID"].strip()]
+              }
+              with open(final_file, "rb") as f_obj:
+                  upload_res = requests.post(
+                      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
+                      headers=headers,
+                      files={
+                          "data": ("metadata", json.dumps(metadata), "application/json; charset=UTF-8"),
+                          "file": f_obj
+                      },
+                      timeout=180
+                  )
+              upload_res.raise_for_status()
+              file_id = upload_res.json()["id"]
+
+              requests.post(
+                  f"https://www.googleapis.com/drive/v3/files/{file_id}/permissions?supportsAllDrives=true",
+                  headers=headers,
+                  json={"role": "reader", "type": "anyone"},
+                  timeout=20
+              ).raise_for_status()
+
+              download_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+
+              # Privacy: Link sirf Firebase mein user ke node par save hoga, logs mein print nahi hoga
+              fb_patch(f"jobs/{user_id}/{job_id}", {
+                  "status": "completed",
+                  "download_url": download_url,
+                  "file_name": output_name,
+                  "completed_at": int(time.time())
+              })
+              print("SUCCESS: Task completed and synced privately to Firebase.")
+
+          except Exception as e:
+              print("JOB FAILED:", str(e))
+              fb_patch(f"jobs/{user_id}/{job_id}", {
+                  "status": "failed",
+                  "error": str(e),
+                  "completed_at": int(time.time())
+              })
+              raise
+          finally:
+              # Hamesha user ka active_job lock khol do taaki next request chal sake
+              fb_delete(f"users/{user_id}/active_job")
+          EOF
+
+      - name: Unlock User on Timeout or Crash
+        if: failure() || cancelled()
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          USER_ID: ${{ github.event.inputs.user_id }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+        run: |
+          curl -s -X PATCH "$FIREBASE_DB_URL/jobs/$USER_ID/$JOB_ID.json?auth=$FIREBASE_DB_SECRET" \
+            -d '{"status":"failed","error":"Job timed out (18m limit) or crashed"}' > /dev/null
+          curl -s -X DELETE "$FIREBASE_DB_URL/users/$USER_ID/active_job.json?auth=$FIREBASE_DB_SECRET" > /dev/null
+          
