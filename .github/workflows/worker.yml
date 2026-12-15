@@ -45,6 +45,14 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Setup Android SDK for APK builds
+        if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle for APK builds
+        if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Setup Java 17 for APK builds
         if: ${{ github.event.inputs.task_type == 'apk' || github.event.inputs.task_type == 'apk_compile' }}
         uses: actions/setup-java@v4
@@ -83,16 +91,48 @@ jobs:
           TASK_TYPE: ${{ github.event.inputs.task_type }}
           SOURCE_URL: ${{ github.event.inputs.source_url }}
           OUTPUT_NAME: ${{ github.event.inputs.output_name }}
-        run: python worker/runner.py
+          SAIF_JOB_LOG: /tmp/saif_job_run.log
+        run: |
+          : > "$SAIF_JOB_LOG"
+          python worker/runner.py
 
-      - name: Unlock user if the worker failed or timed out
-        if: failure() || cancelled()
+      - name: Write sanitized failure diagnostics
+        if: failure()
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          USER_ID: ${{ github.event.inputs.user_id }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SAIF_JOB_LOG: /tmp/saif_job_run.log
+        run: python worker/failure_handler.py
+
+      - name: Always unlock active job
+        if: always()
         env:
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
           FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
           USER_ID: ${{ github.event.inputs.user_id }}
           JOB_ID: ${{ github.event.inputs.job_id }}
         run: |
-          curl --fail-with-body -sS -X PATCH "$FIREBASE_DB_URL/jobs/$USER_ID/$JOB_ID.json?auth=$FIREBASE_DB_SECRET" \
-            -d '{"status":"failed","error":"Job timed out (18m limit) or crashed"}' > /dev/null || true
-          curl -sS -X DELETE "$FIREBASE_DB_URL/users/$USER_ID/active_job.json?auth=$FIREBASE_DB_SECRET" > /dev/null || true
+          python - <<'PY'
+          import os
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+          base = os.environ['FIREBASE_DB_URL'].strip().rstrip('/')
+          secret = quote(os.environ['FIREBASE_DB_SECRET'].strip(), safe='')
+          user = quote(os.environ['USER_ID'].strip(), safe='')
+          request = Request(f"{base}/users/{user}/active_job.json?auth={secret}", method='DELETE')
+          with urlopen(request, timeout=20) as response:
+              response.read()
+
+      - name: Always delete uploaded input archive
+        if: always()
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_DB_SECRET: ${{ secrets.FIREBASE_DB_SECRET }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          USER_ID: ${{ github.event.inputs.user_id }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+        run: python worker/cleanup_input.py
