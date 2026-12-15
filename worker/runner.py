@@ -6,9 +6,11 @@ import pathlib
 import shutil
 import subprocess
 import time
+import traceback
 import zipfile
 
 import requests
+from diagnostics import LOG_PATH, sanitize
 
 MAX_BYTES = 209_715_200
 MAX_DURATION = 240
@@ -108,14 +110,30 @@ def safe_extract(zip_path, destination):
 
 
 def run(command, **kwargs):
-    subprocess.run(command, check=True, **kwargs)
+    """Run a build/render command, mirroring combined output to console and log."""
+    pathlib.Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
+    output_parts = []
+    with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as log:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, errors="replace", **kwargs)
+        assert process.stdout is not None
+        for line in process.stdout:
+            output_parts.append(line)
+            log.write(sanitize(line))
+            log.flush()
+            print(line, end="", flush=True)
+        return_code = process.wait()
+    output = "".join(output_parts)
+    if return_code:
+        raise subprocess.CalledProcessError(return_code, command, output=output)
+    return output
 
 
 def check_duration(path, claimed=None):
-    result = subprocess.check_output([
+    result = run([
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-    ], text=True).strip()
+    ]).strip()
     duration = float(result or 0)
     if duration > MAX_DURATION:
         raise ValueError("Video duration exceeds the 4 minute cloud limit (240 seconds).")
@@ -124,10 +142,81 @@ def check_duration(path, claimed=None):
     return duration
 
 
+def _project_root(extracted):
+    extracted = pathlib.Path(extracted)
+    directories = sorted(path for path in extracted.iterdir() if path.is_dir())
+    markers = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+               "AndroidManifest.xml", "index.html")
+    candidates = [directory for directory in directories
+                  if any((directory / marker).is_file() for marker in markers)
+                  or any((directory / "src/main" / marker).is_file() for marker in markers)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(directories) == 1 and all(path.is_dir() or path.name.startswith(".")
+                                     for path in extracted.iterdir()):
+        return directories[0]
+    return extracted
+
+
+def _has_native_markers(root):
+    markers = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+    if any((root / marker).is_file() for marker in markers):
+        return True
+    manifest = (root / "AndroidManifest.xml").is_file() or (root / "src/main/AndroidManifest.xml").is_file()
+    return manifest and any((root / folder).exists() for folder in
+                            ("src/main/java", "src/main/kotlin", "src/main/res", "java", "res"))
+
+
+def _prepare_minimal_native(root):
+    """Wrap a flat manifest/java/res source tree in a deterministic AGP project."""
+    manifest = root / "AndroidManifest.xml"
+    if not manifest.is_file():
+        manifest = root / "src/main/AndroidManifest.xml"
+    if not manifest.is_file():
+        return
+    app = root / "app"
+    (app / "src/main").mkdir(parents=True, exist_ok=True)
+    source = root / "src/main"
+    for name in ("java", "kotlin", "res"):
+        candidates = [root / name, source / name]
+        found = next((candidate for candidate in candidates if candidate.exists()), None)
+        if found:
+            target = app / "src/main" / name
+            if found.resolve() != target.resolve():
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(found, target)
+    target_manifest = app / "src/main/AndroidManifest.xml"
+    if manifest.resolve() != target_manifest.resolve():
+        shutil.copy2(manifest, target_manifest)
+    if not (root / "settings.gradle").exists() and not (root / "settings.gradle.kts").exists():
+        (root / "settings.gradle").write_text("pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\n" "dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = 'SaifGeneratedApp'\ninclude ':app'\n")
+    if not (root / "build.gradle").exists() and not (root / "build.gradle.kts").exists():
+        (root / "build.gradle").write_text("plugins { id 'com.android.application' version '8.6.1' apply false }\n")
+    if not (app / "build.gradle").exists() and not (app / "build.gradle.kts").exists():
+        (app / "build.gradle").write_text("plugins { id 'com.android.application' }\nandroid { namespace 'com.saif.generated'; compileSdk 35; defaultConfig { applicationId 'com.saif.generated'; minSdk 23; targetSdk 28 } }\n")
+
+
+def _prepare_html_webview(root):
+    html = next((p for p in [root / "index.html", *root.rglob("index.html")] if p.is_file()), None)
+    if not html:
+        return False
+    app = root / "app"
+    assets = app / "src/main/assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(html.parent, assets, dirs_exist_ok=True)
+    main = app / "src/main/java/com/saif/generated"
+    main.mkdir(parents=True, exist_ok=True)
+    (main / "MainActivity.java").write_text("package com.saif.generated;\nimport android.app.Activity;\nimport android.os.Bundle;\nimport android.webkit.WebView;\npublic class MainActivity extends Activity { public void onCreate(Bundle b){ super.onCreate(b); WebView w=new WebView(this); w.getSettings().setJavaScriptEnabled(true); setContentView(w); w.loadUrl(\"file:///android_asset/index.html\"); } }\n")
+    (app / "src/main/AndroidManifest.xml").write_text("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"><application android:theme=\"@android:style/Theme.Material.Light.NoActionBar\" android:label=\"SAIF App\"><activity android:name=\".MainActivity\" android:exported=\"true\"><intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter></activity></application></manifest>")
+    _prepare_minimal_native(root)
+    return True
+
+
 def compile_apk(payload, task_type, source_url, token):
     zip_path = WORK / "source.zip"
     if task_type == "apk_compile":
-        download_drive(payload.get("sourceZipFileId") or payload.get("source_zip_file_id"), zip_path, token)
+        download_drive(payload.get("sourceZipFileId") or payload.get("source_zip_file_id") or payload.get("input_file_id"), zip_path, token)
         build_type = str(payload.get("buildType", payload.get("build_type", "debug"))).lower()
         if build_type not in ("debug", "release"):
             raise ValueError("buildType must be debug or release.")
@@ -136,18 +225,31 @@ def compile_apk(payload, task_type, source_url, token):
             raise ValueError("Legacy APK source_url is required.")
         download(source_url, zip_path)
         build_type = "debug"
-    safe_extract(zip_path, WORK / "project")
-    wrappers = glob.glob(str(WORK / "project" / "**" / "gradlew"), recursive=True)
-    if not wrappers:
-        raise ValueError("Project mein gradlew nahi mila.")
-    project_dir = pathlib.Path(wrappers[0]).parent
-    run(["chmod", "+x", "gradlew"], cwd=project_dir)
+    extracted = WORK / "project"
+    safe_extract(zip_path, extracted)
+    project_dir = _project_root(extracted)
+    native = _has_native_markers(project_dir)
+    if not native:
+        if not _prepare_html_webview(project_dir):
+            files = sorted(str(p.relative_to(extracted)) for p in extracted.iterdir())
+            raise ValueError("No valid native Android project or index.html found. Extracted top-level files: " + ", ".join(files[:80]))
+        native = True
+    if native:
+        _prepare_minimal_native(project_dir)
+    wrapper = project_dir / "gradlew"
+    if wrapper.is_file():
+        run(["chmod", "+x", str(wrapper)], cwd=project_dir)
+        command = ["./gradlew"]
+    elif shutil.which("gradle"):
+        command = ["gradle"]
+    else:
+        raise ValueError("Native Android project found but neither gradlew nor Gradle is available.")
     gradle_task = "assembleRelease" if build_type == "release" else "assembleDebug"
-    run(["./gradlew", gradle_task, "--no-daemon", "--stacktrace"], cwd=project_dir, timeout=900)
+    run(command + [gradle_task, "--no-daemon", "--stacktrace"], cwd=project_dir, timeout=900)
     apks = glob.glob(str(project_dir / "**" / "outputs" / "apk" / "**" / "*.apk"), recursive=True)
     if not apks:
-        raise ValueError("APK compile hua par output file nahi mili.")
-    return pathlib.Path(apks[0])
+        raise ValueError("Native build completed but no APK output was found.")
+    return pathlib.Path(sorted(apks)[0])
 
 
 def compile_single_video(source_url, token, output_path):
@@ -203,10 +305,10 @@ def compile_video_assets(payload, token, output_path):
     audio_id = audio_id or ((audio_assets[0].get("fileId") or audio_assets[0].get("file_id")) if audio_assets else None)
     if audio_id:
         audio_path = download_drive(audio_id, WORK / "mix-audio", token)
-        audio_probe = subprocess.run([
+        audio_probe = run([
             "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
             "-of", "csv=p=0", str(joined),
-        ], capture_output=True, text=True, check=True).stdout.strip()
+        ]).strip()
         command = ["ffmpeg", "-y", "-i", str(joined), "-i", str(audio_path)]
         if audio_probe:
             command += ["-filter_complex", "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]",
@@ -364,19 +466,14 @@ def main():
 try:
     main()
 except Exception as error:
-    message = str(error) or error.__class__.__name__
+    message = sanitize(str(error) or error.__class__.__name__)
+    with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as log:
+        log.write(sanitize(traceback.format_exc()))
     print("JOB FAILED:", message)
     try:
-        fb_patch(f"jobs/{USER_ID}/{JOB_ID}", {
-            "status": "failed", "error": message, "completed_at": int(time.time()),
-        })
+        fb_delete(f"users/{USER_ID}/active_job")
     except Exception as firebase_error:
-        print("Unable to update Firebase failure status:", str(firebase_error))
-    finally:
-        try:
-            fb_delete(f"users/{USER_ID}/active_job")
-        except Exception as firebase_error:
-            print("Unable to release Firebase active_job lock:", str(firebase_error))
+        print("Unable to release active job lock:", sanitize(str(firebase_error)))
     raise
 else:
     try:
