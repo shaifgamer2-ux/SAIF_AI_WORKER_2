@@ -130,11 +130,20 @@ def run(command, **kwargs):
 
 
 def check_duration(path, claimed=None):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise RuntimeError("ffprobe is required but is not available on PATH.")
+    path = pathlib.Path(path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise ValueError("Rendered video is missing or empty.")
     result = run([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+        ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+        "-of", "json", str(path),
     ]).strip()
-    duration = float(result or 0)
+    probe = json.loads(result or "{}")
+    duration = float(probe.get("format", {}).get("duration") or 0)
+    if duration <= 0 or not any(stream.get("codec_type") == "video" for stream in probe.get("streams", [])):
+        raise ValueError("Rendered MP4 failed ffprobe validation or has no video stream.")
     if duration > MAX_DURATION:
         raise ValueError("Video duration exceeds the 4 minute cloud limit (240 seconds).")
     if claimed and duration > float(claimed) + 2:
@@ -431,6 +440,10 @@ def main():
         raise ValueError("Total downloaded assets exceed the 200 MB cloud limit.")
     if result.stat().st_size > MAX_BYTES:
         raise ValueError("Output file exceeds the 200 MB cloud limit.")
+    if extension == ".mp4":
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("ffmpeg is required but is not available on PATH.")
+        check_duration(result, task.get("durationSec", task.get("duration_sec")))
     metadata = {"name": output_name, "parents": [os.environ["GDRIVE_FOLDER_ID"].strip()]}
     with result.open("rb") as source_file:
         response = requests.post(

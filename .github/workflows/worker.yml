@@ -69,10 +69,13 @@ jobs:
       - name: Install task dependencies
         run: |
           python -m pip install --disable-pip-version-check requests
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
-          fi
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-core
+          command -v ffmpeg
+          command -v ffprobe
+          ffmpeg -version
+          ffprobe -version
+          python -c "import shutil; assert shutil.which('ffmpeg'), 'ffmpeg is not on PATH'; assert shutil.which('ffprobe'), 'ffprobe is not on PATH'"
           if [ "${{ github.event.inputs.task_type }}" = "motion_graphics_render" ]; then
             npm install --no-save playwright
             npx playwright install --with-deps chromium
