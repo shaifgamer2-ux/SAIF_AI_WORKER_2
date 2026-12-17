@@ -95,6 +95,8 @@ def download_drive(file_id, destination, headers):
 def safe_extract(zip_path, destination):
     destination = pathlib.Path(destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError("Downloaded project bundle is not a valid ZIP archive.")
     with zipfile.ZipFile(zip_path) as archive:
         entries = archive.infolist()
         if sum(entry.file_size for entry in entries) > 1024 * 1024 * 1024:
@@ -112,20 +114,23 @@ def safe_extract(zip_path, destination):
 def run(command, **kwargs):
     """Run a build/render command, mirroring combined output to console and log."""
     pathlib.Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
-    output_parts = []
+    timeout = kwargs.pop("timeout", None)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, errors="replace", **kwargs)
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        process.kill()
+        output, _ = process.communicate()
+        captured = output or error.output or ""
+        with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as log:
+            log.write(sanitize(captured))
+        raise subprocess.TimeoutExpired(command, timeout, output=captured) from error
     with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as log:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   text=True, errors="replace", **kwargs)
-        assert process.stdout is not None
-        for line in process.stdout:
-            output_parts.append(line)
-            log.write(sanitize(line))
-            log.flush()
-            print(line, end="", flush=True)
-        return_code = process.wait()
-    output = "".join(output_parts)
-    if return_code:
-        raise subprocess.CalledProcessError(return_code, command, output=output)
+        log.write(sanitize(output))
+    print(output, end="", flush=True)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command, output=output)
     return output
 
 
@@ -288,6 +293,21 @@ def compile_video_assets(payload, token, output_path):
             raise ValueError(f"assets[{index}] must be an object.")
         file_id = asset.get("fileId") or asset.get("file_id")
         source = download_drive(file_id, WORK / f"clip-{index}-source", token)
+        asset_type = str(asset.get("type", "")).lower()
+        asset_name = str(asset.get("name", asset.get("fileName", asset.get("file_name", "")))).lower()
+        is_image = (asset_type.startswith("image")
+                    or str(asset.get("mimeType", asset.get("mime_type", ""))).startswith("image/")
+                    or pathlib.Path(asset_name).suffix in (".jpg", ".jpeg", ".png", ".webp"))
+        if is_image:
+            still_duration = float(asset.get("durationSec", asset.get("duration_sec", 5)) or 5)
+            if still_duration <= 0:
+                raise ValueError(f"assets[{index}].durationSec must be positive for a still image.")
+            clip_path = WORK / f"clip-{index}.mp4"
+            run(["ffmpeg", "-y", "-loop", "1", "-framerate", "30", "-i", str(source), "-t", str(still_duration),
+                 "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+                 "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", str(clip_path)])
+            normalized.append(clip_path)
+            continue
         trim_start = float(asset.get("trimStart", asset.get("trim_start", 0)) or 0)
         trim_end = asset.get("trimEnd", asset.get("trim_end"))
         if trim_start < 0:
@@ -299,7 +319,7 @@ def compile_video_assets(payload, token, output_path):
         if trim_end is not None:
             command += ["-t", str(float(trim_end) - trim_start)]
         command += ["-map", "0:v:0", "-map", "0:a?", "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", str(clip_path)]
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", str(clip_path)]
         run(command)
         normalized.append(clip_path)
 
@@ -335,14 +355,24 @@ def compile_video_assets(payload, token, output_path):
 def render_motion_graphics(payload, token, output_path):
     bundle = payload.get("bundleFileId") or payload.get("bundle_file_id")
     if bundle:
-        bundle_path = download_drive(bundle, WORK / "bundle.zip", token)
-        safe_extract(bundle_path, WORK / "motion")
-        candidates = list((WORK / "motion").rglob("index.html"))
-        if not candidates:
-            candidates = list((WORK / "motion").rglob("*.html"))
-        if not candidates:
-            raise ValueError("Motion graphics bundle must contain an HTML entry file.")
-        html_path = candidates[0]
+        bundle_path = download_drive(bundle, WORK / "bundle-input", token)
+        motion_dir = WORK / "motion"
+        motion_dir.mkdir(parents=True, exist_ok=True)
+        if zipfile.is_zipfile(bundle_path):
+            safe_extract(bundle_path, motion_dir)
+            candidates = list(motion_dir.rglob("index.html"))
+            if not candidates:
+                candidates = list(motion_dir.rglob("*.html"))
+            if not candidates:
+                raise ValueError("Motion graphics bundle must contain an HTML entry file.")
+            html_path = candidates[0]
+        else:
+            # Some clients upload a standalone HTML scene rather than a ZIP.
+            sample = bundle_path.read_bytes()[:4096].decode("utf-8", errors="ignore").lower()
+            if "<html" not in sample and "<!doctype html" not in sample:
+                raise ValueError("Motion graphics input must be a ZIP bundle or raw HTML file.")
+            html_path = motion_dir / "index.html"
+            shutil.copyfile(bundle_path, html_path)
     else:
         code = payload.get("code", payload.get("inlineCode", payload.get("inline_code", "")))
         if not isinstance(code, str) or not code.strip():
@@ -352,46 +382,48 @@ def render_motion_graphics(payload, token, output_path):
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(html, encoding="utf-8")
 
-    fps = int(payload.get("fps", 30))
+    duration = float(payload.get("durationSec", payload.get("duration_sec", 0)))
+    if duration <= 0 or duration > MAX_DURATION:
+        raise ValueError("Motion graphics duration must be between 0 and 240 seconds.")
+    fps = int(payload.get("fps", 24 if duration > 30 else 30))
     if fps < 1 or fps > 60:
         raise ValueError("Motion graphics fps must be between 1 and 60.")
     width, height = [int(value) for value in str(payload.get("resolution", "1280x720")).lower().split("x", 1)]
     if width < 320 or height < 240 or width > 3840 or height > 2160:
         raise ValueError("Motion graphics resolution must be between 320x240 and 3840x2160.")
-    duration = float(payload.get("durationSec", payload.get("duration_sec", 0)))
-    if duration <= 0 or duration > MAX_DURATION:
-        raise ValueError("Motion graphics duration must be between 0 and 240 seconds.")
-    frames = WORK / "frames"
-    frames.mkdir(exist_ok=True)
     capture_script = WORK / "capture-motion.cjs"
     capture_script.write_text("""const { chromium } = require('playwright');
 const { pathToFileURL } = require('node:url');
 (async () => {
  const browser = await chromium.launch({headless:true,args:['--no-sandbox']});
- const page = await browser.newPage({viewport:{width:Number(process.env.WIDTH),height:Number(process.env.HEIGHT)}});
- await page.goto(pathToFileURL(process.env.HTML_FILE).href, {waitUntil:'load'});
- const fps=Number(process.env.FPS), frames=Number(process.env.FRAME_COUNT);
- for(let i=0;i<frames;i++){
+ try {
+  const page = await browser.newPage({viewport:{width:Number(process.env.WIDTH),height:Number(process.env.HEIGHT)}});
+  await page.goto(pathToFileURL(process.env.HTML_FILE).href, {waitUntil:'load'});
+  const fps=Number(process.env.FPS), frames=Number(process.env.FRAME_COUNT);
+  for(let i=0;i<frames;i++){
    const t=i/fps;
    await page.evaluate(t=>{window.__SAIF_TIME=t;window.dispatchEvent(new CustomEvent('saif:frame',{detail:{time:t}}));},t);
    await page.waitForTimeout(1000/fps);
-   await page.screenshot({path:process.env.FRAMES_DIR+'/'+String(i).padStart(6,'0')+'.png'});
- }
- await browser.close();
+   if(!process.stdout.write(await page.screenshot({type:'png'}))){
+    await new Promise(resolve=>process.stdout.once('drain',resolve));
+   }
+  }
+ } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exit(1)});
 """, encoding="utf-8")
     frame_count = max(1, int(duration * fps))
     env = os.environ.copy()
     env.update({"WIDTH": str(width), "HEIGHT": str(height), "FPS": str(fps), "FRAME_COUNT": str(frame_count),
-                "HTML_FILE": str(html_path.resolve()), "FRAMES_DIR": str(frames.resolve())})
-    run(["node", str(capture_script)], env=env, timeout=720)
-    command = ["ffmpeg", "-y", "-framerate", str(fps), "-i", str(frames / "%06d.png")]
+                "HTML_FILE": str(html_path.resolve())})
     audio_id = payload.get("audioFileId") or payload.get("audio_file_id")
-    if audio_id:
-        audio_path = download_drive(audio_id, WORK / "motion-audio", token)
-        command += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac"]
-    command += ["-t", str(duration), "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(output_path)]
-    run(command)
+    audio_path = download_drive(audio_id, WORK / "motion-audio", token) if audio_id else None
+    import shlex
+    ffmpeg_command = ["ffmpeg", "-y", "-f", "image2pipe", "-vcodec", "png", "-framerate", str(fps), "-i", "pipe:0"]
+    if audio_path:
+        ffmpeg_command += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac"]
+    ffmpeg_command += ["-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
+    pipeline = f"node {shlex.quote(str(capture_script))} | {shlex.join(ffmpeg_command)}"
+    run(["bash", "-o", "pipefail", "-c", pipeline], env=env, timeout=720)
     check_duration(output_path, duration)
     return output_path
 
